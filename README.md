@@ -1,100 +1,114 @@
 # Distributed Task Queue & Job Scheduler
 
-> This project demonstrates backend system design concepts including APIs, data processing, and asynchronous workflows.
-
-## Overview
-
-Built a task queue system supporting asynchronous job execution using a worker-based architecture. Designed REST APIs for task submission, status tracking, and result retrieval. Implemented retry handling for failed tasks and queue monitoring endpoints. Enables concurrent processing using worker threads for improved task throughput.
-
-I started with a simple FIFO queue and kept running into ordering problems with high-priority tasks. That led me to switch to a heap-based priority queue, which solved it cleanly. Then I hit failures during stress testing — tasks were just dying silently — so I added retry logic with a dead-letter queue for tasks that exhaust all retries.
-
-## Features
-
-- **Priority queue** (high / medium / low) using Python's `heapq` — high-priority tasks jump ahead of low-priority ones
-- **4 concurrent worker threads** pulling from the shared queue
-- **Retry mechanism** — failed tasks are re-enqueued up to 3 times before being moved to the dead-letter queue
-- **Dead-letter queue** — stores tasks that failed all retry attempts so they can be inspected
-- **REST API** for task submission, status polling, and result retrieval
-- **Real-time monitoring dashboard** showing queue depth, worker status, and job completion rates (auto-refreshes every 2 seconds)
-- **Redis support** — connects to Redis if available, falls back to in-memory for local development
-
-## Tech Stack
-
-Python · Flask · Redis · REST APIs · Multithreading
-
-## How to Run
-
-```bash
-pip install -r requirements.txt
-python app.py
-```
-
-Open `http://localhost:5000` for the monitoring dashboard.
-
-Optionally start Redis for persistent queue storage:
-```bash
-redis-server
-python worker.py   # run standalone worker process
-```
-
-## API
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/tasks` | Submit a task |
-| POST | `/api/tasks/batch` | Submit multiple tasks |
-| GET | `/api/tasks/<id>` | Poll task status |
-| GET | `/api/tasks/<id>/result` | Get task result |
-| GET | `/api/tasks` | List all tasks (filter by `?status=`) |
-| GET | `/api/monitor` | Queue depth, worker status, throughput |
-| GET | `/api/dead-letter` | Tasks that exhausted all retries |
-| DELETE | `/api/queue/clear` | Clear pending queue |
-
-## Example
-
-```bash
-# Submit a high-priority task
-curl -X POST http://localhost:5000/api/tasks \
-  -H "Content-Type: application/json" \
-  -d '{"task_type": "compute", "payload": {"number": 500}, "priority": "high"}'
-
-# Response
-{"task_id": "a1b2c3d4", "status": "queued", "priority": "high", "queue_position": 1}
-
-# Poll status
-curl http://localhost:5000/api/tasks/a1b2c3d4
-
-# Response when done
-{"task_id": "a1b2c3d4", "status": "completed", "result": {"sum_of_squares": 41541750}}
-
-# Monitor the queue
-curl http://localhost:5000/api/monitor
-```
-
-## Supported Task Types
-
-| Type | Payload | Description |
-|------|---------|-------------|
-| `compute` | `{"number": N}` | Computes sum of squares up to N |
-| `transform` | `{"text": "..."}` | Uppercase, reverse, word count |
-| `aggregate` | `{"values": [1,2,3]}` | Sum, avg, min, max |
-| `simulate_failure` | `{}` | Fails twice then succeeds — tests retry logic |
+A Redis-backed asynchronous task queue with priority scheduling, independent workers, retry handling, dead-letter storage, and REST APIs for task submission and monitoring.
 
 ## Architecture
 
-```
-Producer (REST API)
-     │
-     ▼
-Priority Heap Queue  ←── retry re-enqueue
-     │
-     ▼
-Worker Threads (×4)  ──→  Dead-Letter Queue (on max retries)
-     │
-     ▼
-Result stored in task map → polled via GET /api/tasks/<id>
+```text
+Client -> Flask REST API -> Redis sorted-set priority queue
+                                  |
+                         Independent workers
+                                  |
+                    Execute -> Redis task state/result
+                         |                 |
+                       retry          completed
+                         |
+                  retry limit reached
+                         |
+                  Redis dead-letter list
 ```
 
-## Output
+The API and every worker process use the same Redis instance. There is no in-memory fallback: the service returns an error if Redis is unavailable, rather than silently running a non-distributed queue.
 
-See [sample_output.txt](sample_output.txt) for real API request/response examples including task submission, status polling, dashboard stats, and dead-letter queue inspection.
+## Features
+
+- Redis sorted set for shared priority-based task scheduling (high > medium > low).
+- Independent worker processes/threads consume from the same queue.
+- Task metadata, status, results, and errors stored in Redis.
+- Retry up to three total attempts, then move permanently failed tasks to a Redis dead-letter list.
+- Batch submission, status/result polling, queue monitoring, and dead-letter inspection.
+- Health endpoint reports Redis connectivity.
+
+## Requirements
+
+- Python 3.10+
+- Redis 6+
+
+## Run locally
+
+### 1. Start Redis
+
+With Docker:
+
+```bash
+docker compose up -d redis
+```
+
+Or run a local Redis server.
+
+### 2. Install dependencies
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS/Linux:
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Start the API
+
+```bash
+python app.py
+```
+
+API runs at http://localhost:5000.
+
+### 4. Start workers in a separate terminal
+
+```bash
+python worker.py --workers 4
+```
+
+You can run more worker processes in separate terminals too. All workers share the same Redis queue.
+
+Set a different Redis endpoint with `REDIS_URL`, for example:
+`REDIS_URL=redis://localhost:6379/0`.
+
+## API examples
+
+Submit a high-priority task:
+
+```bash
+curl -X POST http://localhost:5000/api/tasks ^
+  -H "Content-Type: application/json" ^
+  -d "{\"task_type\":\"compute\",\"payload\":{\"number\":500},\"priority\":\"high\"}"
+```
+
+Poll task status (replace TASK_ID):
+
+```bash
+curl http://localhost:5000/api/tasks/TASK_ID
+curl http://localhost:5000/api/tasks/TASK_ID/result
+```
+
+Other endpoints:
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/health` | API and Redis health |
+| POST | `/api/tasks` | Submit one task |
+| POST | `/api/tasks/batch` | Submit a batch (up to 100) |
+| GET | `/api/tasks` | List tasks; optional `?status=completed` |
+| GET | `/api/tasks/<id>` | Get task state and metadata |
+| GET | `/api/tasks/<id>/result` | Get completed result |
+| GET | `/api/monitor` | Queue, worker, and task metrics |
+| GET | `/api/dead-letter` | Inspect permanently failed tasks |
+| DELETE | `/api/queue/clear` | Cancel pending tasks |
+
+Supported task types: `compute`, `transform`, `aggregate`, `simulate_failure`, and `default`. The `simulate_failure` type intentionally fails every attempt to demonstrate retry and dead-letter behavior.
+
+## Important implementation note
+
+This is an educational Redis-backed queue, not a fully fault-tolerant message broker. A worker crash after it removes a task from the sorted set but before it saves completion can leave that task in a running state. Production systems typically use atomic claim/acknowledgement with visibility timeouts or a Redis Streams consumer group, plus idempotent task handlers.

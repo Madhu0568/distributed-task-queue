@@ -1,106 +1,117 @@
-"""
-Worker — pulls tasks from the queue and processes them with retry logic.
-Run this as a standalone process: python worker.py
-"""
-import time
+"""Independent Redis queue worker. Run: python worker.py --workers 4"""
+import argparse
+import logging
+import os
 import threading
-from queue_manager import add_task, get_task, save_status
+import time
 
-MAX_RETRIES = 3
+from queue_manager import (
+    check_connection, pop_task, requeue_task, update_task,
+    move_to_dead_letter, worker_heartbeat,
+)
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(threadName)s %(message)s",
+)
+logger = logging.getLogger(__name__)
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
 
 def process_task(task):
-    """
-    Execute a single task. Raises an exception to simulate failure for testing.
-    Replace this logic with your real task processing code.
-    """
     task_type = task.get("task_type", "default")
-    payload = task.get("payload", {})
+    payload = task.get("payload") or {}
 
     if task_type == "compute":
-        n = payload.get("number", 10)
-        result = sum(i * i for i in range(n))
-        return {"sum_of_squares": result, "input": n}
-
-    elif task_type == "transform":
-        text = payload.get("text", "")
+        n = int(payload.get("number", 10))
+        if n < 0 or n > 1_000_000:
+            raise ValueError("number must be between 0 and 1,000,000")
+        return {"sum_of_squares": sum(i * i for i in range(n)), "input": n}
+    if task_type == "transform":
+        value = str(payload.get("text", ""))
         return {
-            "original": text,
-            "upper": text.upper(),
-            "reversed": text[::-1],
-            "word_count": len(text.split()),
+            "original": value,
+            "upper": value.upper(),
+            "reversed": value[::-1],
+            "word_count": len(value.split()),
         }
-
-    elif task_type == "aggregate":
+    if task_type == "aggregate":
         values = payload.get("values", [])
-        if not values:
-            raise ValueError("No values provided")
+        if not isinstance(values, list) or not values:
+            raise ValueError("values must be a non-empty list")
+        if not all(isinstance(value, (int, float)) for value in values):
+            raise ValueError("values must contain only numbers")
         return {
-            "count": len(values),
-            "sum": sum(values),
+            "count": len(values), "sum": sum(values),
             "average": round(sum(values) / len(values), 2),
-            "min": min(values),
-            "max": max(values),
+            "min": min(values), "max": max(values),
         }
-
-    elif task_type == "simulate_failure":
-        raise Exception("Simulated task failure — triggers retry logic")
-
-    else:
-        return {"message": f"Processed task type: {task_type}", "payload": payload}
+    if task_type == "simulate_failure":
+        # Deliberately fail on every attempt to exercise the DLQ path.
+        raise RuntimeError("Simulated failure for retry/DLQ testing")
+    return {"message": f"Processed task type: {task_type}", "payload": payload}
 
 
-def run_worker(worker_id="worker-1"):
-    """
-    Main worker loop: continuously polls the queue, processes tasks,
-    and re-enqueues failed tasks up to MAX_RETRIES times.
-    """
-    print(f"[{worker_id}] started")
-
+def run_worker(worker_id):
+    logger.info("%s started", worker_id)
     while True:
-        task = get_task()
-
-        if task is None:
-            time.sleep(0.1)
-            continue
-
-        task_id = task.get("task_id", "unknown")
-        print(f"[{worker_id}] processing task {task_id} (type={task.get('task_type')})")
-        save_status(task_id, "running")
-
         try:
-            result = process_task(task)
-            save_status(task_id, "completed")
-            print(f"[{worker_id}] completed {task_id}: {result}")
+            task = pop_task()
+            if task is None:
+                worker_heartbeat(worker_id)
+                time.sleep(0.25)
+                continue
 
-        except Exception as e:
-            retry_count = task.get("retry", 0)
+            task_id = task["task_id"]
+            worker_heartbeat(worker_id, task_id)
+            logger.info("Processing %s (%s)", task_id, task.get("task_type"))
+            try:
+                result = process_task(task)
+                task.update({
+                    "status": "completed", "result": result, "error": None,
+                    "completed_at": time.time(),
+                })
+                update_task(task)
+                logger.info("Completed %s", task_id)
+            except Exception as exc:
+                task["retries"] = int(task.get("retries", 0)) + 1
+                task["error"] = str(exc)
+                if task["retries"] < MAX_RETRIES:
+                    requeue_task(task)
+                    logger.warning("Task %s failed; retry %s/%s: %s",
+                                   task_id, task["retries"], MAX_RETRIES, exc)
+                else:
+                    move_to_dead_letter(task)
+                    logger.error("Task %s moved to dead-letter queue: %s", task_id, exc)
+            finally:
+                worker_heartbeat(worker_id)
+        except Exception:
+            logger.exception("Worker loop error")
+            time.sleep(1)
 
-            if retry_count < MAX_RETRIES:
-                task["retry"] = retry_count + 1
-                save_status(task_id, f"retrying ({task['retry']}/{MAX_RETRIES})")
-                print(f"[{worker_id}] task {task_id} failed — retry {task['retry']}/{MAX_RETRIES}")
-                add_task(task, priority=task.get("priority", 1))
-            else:
-                save_status(task_id, "failed")
-                print(f"[{worker_id}] task {task_id} permanently failed: {e}")
 
-
-def start_workers(num_workers=4):
-    """Start multiple worker threads."""
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--workers", type=int, default=1)
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    check_connection()
     threads = []
-    for i in range(num_workers):
-        t = threading.Thread(target=run_worker, args=(f"worker-{i+1}",), daemon=True)
-        t.start()
-        threads.append(t)
-    print(f"Started {num_workers} worker threads")
-    return threads
-
-
-if __name__ == "__main__":
-    workers = start_workers(num_workers=4)
+    for index in range(args.workers):
+        thread = threading.Thread(
+            target=run_worker, args=(f"worker-{index + 1}",),
+            daemon=True, name=f"worker-{index + 1}",
+        )
+        thread.start()
+        threads.append(thread)
+    logger.info("Started %s worker threads", len(threads))
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("Workers stopped")
+        logger.info("Shutdown requested")
+
+
+if __name__ == "__main__":
+    main()
